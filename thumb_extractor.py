@@ -5,18 +5,20 @@ import requests
 import urllib.parse
 
 HEADERS_DESKTOP = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 COOKIES_YT = {
     "CONSENT": "YES+1",
-    "SOCS": "CAI"
+    "SOCS": "CAISNQgDEitib3FfaWRlbnRpdHByb2Nlc3NlZCI6bnVsbCwic2V0IjoiQ2xvdWRHcm91cENvb2tpZUxpc3QifQ==",
 }
+
 
 def limpar_nome_arquivo(nome):
     nome_limpo = re.sub(r'[\\/*?:"<>|]', "", nome)
     return re.sub(r'\s+', '_', nome_limpo).strip()
+
 
 def baixar_imagem(url, caminho_saida):
     try:
@@ -28,6 +30,71 @@ def baixar_imagem(url, caminho_saida):
     except Exception:
         pass
     return False
+
+
+def _coletar_video_renderers(obj, encontrados, vistos_ids, limite):
+    """Percorre o JSON do YouTube de forma recursiva para achar videoRenderer em qualquer posição."""
+    if len(encontrados) >= limite:
+        return
+
+    if isinstance(obj, dict):
+        if "videoRenderer" in obj and isinstance(obj["videoRenderer"], dict):
+            vr = obj["videoRenderer"]
+            v_id = (vr.get("videoId") or "").strip()
+            runs = (vr.get("title") or {}).get("runs") or []
+            title = "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
+            if not title:
+                title = (((vr.get("title") or {}).get("accessibility") or {}).get("accessibilityData") or {}).get("label", "").strip()
+
+            if v_id and title and v_id not in vistos_ids:
+                vistos_ids.add(v_id)
+                encontrados.append({"id": v_id, "titulo": title})
+                if len(encontrados) >= limite:
+                    return
+
+        for val in obj.values():
+            _coletar_video_renderers(val, encontrados, vistos_ids, limite)
+            if len(encontrados) >= limite:
+                return
+
+    elif isinstance(obj, list):
+        for item in obj:
+            _coletar_video_renderers(item, encontrados, vistos_ids, limite)
+            if len(encontrados) >= limite:
+                return
+
+
+def _buscar_videos_youtube(termo, limite=15):
+    videos = []
+    vistos_ids = set()
+
+    parametros_busca = [
+        f"https://www.youtube.com/results?search_query={urllib.parse.quote(termo)}&hl=pt-BR&gl=BR",
+        f"https://www.youtube.com/results?search_query={urllib.parse.quote(termo)}&hl=en&gl=US",
+    ]
+
+    for url in parametros_busca:
+        if len(videos) >= limite:
+            break
+        try:
+            res = requests.get(url, headers=HEADERS_DESKTOP, cookies=COOKIES_YT, timeout=12)
+            if res.status_code != 200:
+                continue
+
+            match = re.search(r'var ytInitialData\s*=\s*(\{.*?\});\s*</script>', res.text, re.DOTALL)
+            if not match:
+                match = re.search(r'window\["ytInitialData"\]\s*=\s*(\{.*?\});', res.text, re.DOTALL)
+            if not match:
+                match = re.search(r'ytInitialData\s*=\s*(\{.*?\});', res.text, re.DOTALL)
+
+            if match:
+                data = json.loads(match.group(1))
+                _coletar_video_renderers(data, videos, vistos_ids, limite)
+        except Exception:
+            continue
+
+    return videos
+
 
 def gerar_galeria_html(pasta_saida, lista_thumbs, busca_termo):
     """Cria uma galeria HTML visual para você ver todas as fotos no navegador."""
@@ -68,48 +135,23 @@ def gerar_galeria_html(pasta_saida, lista_thumbs, busca_termo):
     with open(os.path.join(pasta_saida, "index.html"), "w", encoding="utf-8") as f:
         f.write(html_content)
 
+
 def extrair_thumbnails_topo(busca_termo, limite=15):
     print("=" * 80)
     print(f"🖼️ EXTRAINDO TOP {limite} THUMBNAILS (MAX QUALITY 1080p): '{busca_termo.upper()}'")
     print("=" * 80)
 
-    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(busca_termo)}"
     pasta_saida = "thumbnails_extraidas"
     os.makedirs(pasta_saida, exist_ok=True)
 
-    videos_encontrados = []
+    videos_encontrados = _buscar_videos_youtube(busca_termo, limite=limite)
 
-    try:
-        res = requests.get(url, headers=HEADERS_DESKTOP, cookies=COOKIES_YT, timeout=10)
-        if res.status_code == 200:
-            match = re.search(r'var ytInitialData\s*=\s*({.*?});</script>', res.text, re.DOTALL)
-            if not match:
-                match = re.search(r'window\["ytInitialData"\]\s*=\s*({.*?});', res.text, re.DOTALL)
-                
-            if match:
-                data = json.loads(match.group(1))
-                contents = data.get('contents', {}).get('twoColumnSearchResultsRenderer', {}).get('primaryContents', {}).get('sectionListRenderer', {}).get('contents', [])
-                
-                for section in contents:
-                    item_list = section.get('itemSectionRenderer', {}).get('contents', [])
-                    for item in item_list:
-                        if 'videoRenderer' in item:
-                            vr = item['videoRenderer']
-                            title = vr.get('title', {}).get('runs', [{}])[0].get('text', '')
-                            v_id = vr.get('videoId', '')
-                            
-                            if v_id and title and v_id not in [v['id'] for v in videos_encontrados]:
-                                videos_encontrados.append({
-                                    "id": v_id,
-                                    "titulo": title
-                                })
-                            if len(videos_encontrados) >= limite:
-                                break
-                    if len(videos_encontrados) >= limite:
-                        break
-    except Exception as e:
-        print(f"❌ Erro ao acessar o YouTube: {e}")
-        return
+    # Fallback se o termo exato com "download" ou similar vier vazio
+    if not videos_encontrados and " " in busca_termo.strip():
+        termo_sem_fim = " ".join(busca_termo.strip().split()[:-1])
+        if len(termo_sem_fim) >= 3:
+            print(f"🔄 Tentando variação da busca: '{termo_sem_fim}'...")
+            videos_encontrados = _buscar_videos_youtube(termo_sem_fim, limite=limite)
 
     if not videos_encontrados:
         print("⚠️ Nenhum vídeo encontrado.")
@@ -121,8 +163,8 @@ def extrair_thumbnails_topo(busca_termo, limite=15):
 
     for idx, vid in enumerate(videos_encontrados, 1):
         v_id = vid["id"]
-        titulo_limpo = limpar_nome_arquivo(vid["titulo"])[:35]
-        
+        titulo_limpo = limpar_nome_arquivo(vid["titulo"])[:35] or f"video_{v_id}"
+
         url_maxres = f"https://i.ytimg.com/vi/{v_id}/maxresdefault.jpg"
         url_hq = f"https://i.ytimg.com/vi/{v_id}/hqdefault.jpg"
 
@@ -148,6 +190,7 @@ def extrair_thumbnails_topo(busca_termo, limite=15):
     print("\n" + "=" * 80)
     print(f"📁 TODAS AS {len(lista_para_galeria)} CAPAS E A GALERIA FORAM SALVAS COM SUCESSO!")
     print("=" * 80)
+
 
 if __name__ == "__main__":
     termo = os.getenv("SEARCH_QUERY", "Avakin Life Mod Menu").strip()
