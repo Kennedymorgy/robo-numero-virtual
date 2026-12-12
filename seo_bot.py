@@ -19,7 +19,7 @@ COOKIES_YT = {
 }
 
 # Lixo de sistema, canais genéricos e consoles que gastam espaço das suas tags
-LIXO_PLATAFORMAS_E_CANANIS = {
+LIXO_PLATAFORMAS_E_CANAIS = {
     'vídeo', 'compartilhamento', 'celular com câmera', 'videofone', 'gratuito', 'envio',
     'video', 'sharing', 'camera phone', 'free', 'upload', 'youtube', 'yt', 'shorts',
     'mobile', 'cell phone', 'phone', 'app', 'google', 'menu', 'header', 'button', 'icon',
@@ -29,9 +29,11 @@ LIXO_PLATAFORMAS_E_CANANIS = {
     'brksedu', 'alanzoka', 'gameplayrj', 'lipao', 'dazinho', 'combination'
 }
 
+
 def eh_hex_color(string):
     """Filtra vazamentos de cores CSS Hexadecimal do HTML do YouTube."""
     return bool(re.fullmatch(r'^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$|^[0-9a-fA-F]{8}$', string))
+
 
 def limpar_titulo_anti_strike(titulo):
     """Substitui termos sensíveis para proteger a conta contra políticas do YouTube."""
@@ -50,11 +52,28 @@ def limpar_titulo_anti_strike(titulo):
         titulo_limpo = re.sub(padrao, sub, titulo_limpo, flags=re.IGNORECASE)
     return titulo_limpo.strip()
 
+
 def eh_hashtag_valida(ht_raw):
     ht = ht_raw.lower().replace("#", "").strip()
-    if len(ht) < 2 or ht.isdigit() or ht in LIXO_PLATAFORMAS_E_CANANIS or eh_hex_color(ht):
+    if len(ht) < 2 or ht.isdigit() or ht in LIXO_PLATAFORMAS_E_CANAIS or eh_hex_color(ht):
         return False
     return True
+
+
+def pertence_ao_jogo_exato(termo_lower, jogo_clean):
+    """Garante que o termo pertence mesmo ao jogo solicitado."""
+    jogo_lower = re.sub(r'\s+', ' ', jogo_clean.lower()).strip()
+    if not jogo_lower:
+        return False
+    if jogo_lower in termo_lower:
+        return True
+    palavras = [p for p in jogo_lower.split() if len(p) > 1]
+    if not palavras:
+        return False
+    # Exige que pelo menos 70% das palavras do nome do jogo apareçam juntas/no termo
+    acertos = sum(1 for p in palavras if re.search(r'\b' + re.escape(p) + r'\b', termo_lower))
+    return acertos >= max(1, (len(palavras) * 2 + 2) // 3)
+
 
 def buscar_autocomplete_yt(termo, lang="pt", country="BR"):
     """Consulta o serviço oficial de autocomplete do YouTube em tempo real."""
@@ -67,6 +86,60 @@ def buscar_autocomplete_yt(termo, lang="pt", country="BR"):
         pass
     return []
 
+
+def minerar_tendencias_da_semana_yt(jogo_clean, categoria, idioma_modo):
+    """
+    Busca vídeos publicados na última semana (sp=EgIIAw%3D%3D) e extrai termos
+    reais que estão aparecendo nos resultados recentes do jogo.
+    """
+    if categoria == "pc":
+        base_queries = [f"{jogo_clean} pc", f"{jogo_clean} pc fraco", f"{jogo_clean} download"]
+    elif categoria == "android":
+        base_queries = [f"{jogo_clean} mod apk", f"{jogo_clean} atualizado", f"{jogo_clean} download"]
+    else:
+        base_queries = [f"{jogo_clean} ppsspp", f"{jogo_clean} iso", f"{jogo_clean} download"]
+
+    termos_semana = []
+    titulos_semana = []
+
+    for q in base_queries:
+        hl = "en" if idioma_modo == "ingles" else "pt-BR"
+        gl = "US" if idioma_modo == "ingles" else "BR"
+        # sp=EgIIAw%3D%3D filtra resultados da última semana no YouTube
+        url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(q)}&sp=EgIIAw%253D%253D&hl={hl}&gl={gl}"
+        try:
+            res = requests.get(url, headers=HEADERS_DESKTOP, cookies=COOKIES_YT, timeout=8)
+            if res.status_code == 200:
+                match = re.search(r'var ytInitialData\s*=\s*({.*?});</script>', res.text, re.DOTALL)
+                if match:
+                    data = json.loads(match.group(1))
+                    contents = (
+                        data.get('contents', {})
+                        .get('twoColumnSearchResultsRenderer', {})
+                        .get('primaryContents', {})
+                        .get('sectionListRenderer', {})
+                        .get('contents', [])
+                    )
+                    for section in contents:
+                        item_list = section.get('itemSectionRenderer', {}).get('contents', [])
+                        for item in item_list:
+                            if 'videoRenderer' in item:
+                                vr = item['videoRenderer']
+                                title = vr.get('title', {}).get('runs', [{}])[0].get('text', '')
+                                if title:
+                                    titulos_semana.append(limpar_titulo_anti_strike(title))
+                                    # Extrai frases curtas e termos relevantes do título recente
+                                    pedacos = re.split(r'[|\-–—/()\[\]!?:]+', title.lower())
+                                    for p in pedacos:
+                                        p_limpo = re.sub(r'[^\w\s+]', '', p).strip()
+                                        if 4 <= len(p_limpo) <= 55 and pertence_ao_jogo_exato(p_limpo, jogo_clean):
+                                            termos_semana.append(p_limpo)
+        except Exception:
+            pass
+
+    return termos_semana, titulos_semana
+
+
 # ==============================================================================
 # SISTEMA DE BOTS DEDICADOS POR PLATAFORMA (ANDROID, PPSSPP, PC)
 # ==============================================================================
@@ -75,7 +148,7 @@ def buscar_autocomplete_yt(termo, lang="pt", country="BR"):
 def bot_1_minerador_android(jogo_clean, idioma_modo):
     queries_pt = [
         f"{jogo_clean} mod apk", f"{jogo_clean} mod menu", f"{jogo_clean} dinheiro infinito",
-        f"{jogo_clean} mediafire", f"{jogo_clean} atualizado {ANO_ATUAL}", f"como baixar {jogo_clean} mod"
+        f"{jogo_clean} mediafire", f"{jogo_clean} atualizado", f"como baixar {jogo_clean} mod"
     ]
     queries_en = [
         f"{jogo_clean} mod apk", f"{jogo_clean} mod menu", f"{jogo_clean} unlimited money",
@@ -90,19 +163,31 @@ def bot_1_minerador_android(jogo_clean, idioma_modo):
             resultados.extend(buscar_autocomplete_yt(q, "en", "US"))
     return resultados
 
-def bot_2_filtro_android(buscas_brutas, jogo_clean):
+
+def bot_2_filtro_android(buscas_brutas, jogo_clean, termos_semana=None):
     frequencia = Counter()
     termo_map = {}
+    semana_set = {t.lower().strip() for t in (termos_semana or [])}
+
     for cand in buscas_brutas:
         c_clean = re.sub(r'[^\w\s\-\/]', '', cand).strip()
         c_lower = c_clean.lower()
-        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANANIS or "ppsspp" in c_lower or "pc " in c_lower:
+        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANAIS or "ppsspp" in c_lower or "pc " in c_lower:
             continue
-        if any(p in c_lower for p in jogo_clean.lower().split()):
-            frequencia[c_lower] += 1
+        if pertence_ao_jogo_exato(c_lower, jogo_clean):
+            peso = 4 if c_lower in semana_set else 1
+            frequencia[c_lower] += peso
             if c_lower not in termo_map:
                 termo_map[c_lower] = c_clean
+
+    for t_sem in semana_set:
+        if pertence_ao_jogo_exato(t_sem, jogo_clean) and "ppsspp" not in t_sem and "pc " not in t_sem:
+            frequencia[t_sem] += 5
+            if t_sem not in termo_map:
+                termo_map[t_sem] = t_sem
+
     return termo_map, frequencia
+
 
 # --- PLATAFORMA 2: PPSSPP ---
 def bot_3_minerador_ppsspp(jogo_clean, idioma_modo):
@@ -123,19 +208,31 @@ def bot_3_minerador_ppsspp(jogo_clean, idioma_modo):
             resultados.extend(buscar_autocomplete_yt(q, "en", "US"))
     return resultados
 
-def bot_4_filtro_ppsspp(buscas_brutas, jogo_clean):
+
+def bot_4_filtro_ppsspp(buscas_brutas, jogo_clean, termos_semana=None):
     frequencia = Counter()
     termo_map = {}
+    semana_set = {t.lower().strip() for t in (termos_semana or [])}
+
     for cand in buscas_brutas:
         c_clean = re.sub(r'[^\w\s\-\/]', '', cand).strip()
         c_lower = c_clean.lower()
-        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANANIS or "apk" in c_lower:
+        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANAIS or "apk" in c_lower:
             continue
-        if any(p in c_lower for p in jogo_clean.lower().split()):
-            frequencia[c_lower] += 1
+        if pertence_ao_jogo_exato(c_lower, jogo_clean):
+            peso = 4 if c_lower in semana_set else 1
+            frequencia[c_lower] += peso
             if c_lower not in termo_map:
                 termo_map[c_lower] = c_clean
+
+    for t_sem in semana_set:
+        if pertence_ao_jogo_exato(t_sem, jogo_clean) and "apk" not in t_sem:
+            frequencia[t_sem] += 5
+            if t_sem not in termo_map:
+                termo_map[t_sem] = t_sem
+
     return termo_map, frequencia
+
 
 # --- PLATAFORMA 3: PC ---
 def bot_5_minerador_pc(jogo_clean, idioma_modo):
@@ -157,41 +254,47 @@ def bot_5_minerador_pc(jogo_clean, idioma_modo):
             resultados.extend(buscar_autocomplete_yt(q, "en", "US"))
     return resultados
 
-def bot_6_filtro_pc(buscas_brutas, jogo_clean):
+
+def bot_6_filtro_pc(buscas_brutas, jogo_clean, termos_semana=None):
     frequencia = Counter()
     termo_map = {}
+    semana_set = {t.lower().strip() for t in (termos_semana or [])}
     termos_bloqueados_pc = [
-        'celular', 'mobile', 'apk', 'android', 'ps3', 'ps4', 'xbox', 
+        'celular', 'mobile', 'apk', 'android', 'ps3', 'ps4', 'xbox',
         'ppsspp', 'psp', 'winlator', 'mobox', 'exagear', 'emulator'
     ]
 
     for cand in buscas_brutas:
         c_clean = re.sub(r'[^\w\s\-\/]', '', cand).strip()
-        for ano_antigo in range(2015, ANO_ATUAL):
-            c_clean = re.sub(r'\b' + str(ano_antigo) + r'\b', str(ANO_ATUAL), c_clean, flags=re.IGNORECASE)
-
         c_lower = c_clean.lower()
-        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANANIS:
+        if len(c_clean) <= 3 or c_lower in LIXO_PLATAFORMAS_E_CANAIS:
             continue
         if any(b in c_lower for b in termos_bloqueados_pc):
             continue
 
-        if any(p in c_lower for p in jogo_clean.lower().split()):
-            pontos = 1
+        if pertence_ao_jogo_exato(c_lower, jogo_clean):
+            pontos = 4 if c_lower in semana_set else 1
             if any(k in c_lower for k in ['pc fraco', 'como baixar', 'download', 'requisitos', 'gameplay', 'low end', 'system requirements']):
-                pontos += 3
+                pontos += 2
             frequencia[c_lower] += pontos
             if c_lower not in termo_map:
                 termo_map[c_lower] = c_clean
 
+    for t_sem in semana_set:
+        if pertence_ao_jogo_exato(t_sem, jogo_clean) and not any(b in t_sem for b in termos_bloqueados_pc):
+            frequencia[t_sem] += 5
+            if t_sem not in termo_map:
+                termo_map[t_sem] = t_sem
+
     return termo_map, frequencia
+
 
 # ==============================================================================
 # BOT 7: GERADOR DE IDEIAS DE THUMBNAIL & GATILHOS MENTAIS (CTR TURBO)
 # ==============================================================================
 def bot_7_gerador_ctr_e_thumb(jogo_clean, categoria):
     """BOT 7: Cria automaticamente gatilhos visuais e textos curtos para thumbnails de alto clique."""
-    
+
     if categoria == "pc":
         textos_thumb = [
             "RODOU EM 2GB!",
@@ -205,7 +308,7 @@ def bot_7_gerador_ctr_e_thumb(jogo_clean, categoria):
             "e um ícone de PC Fraco/Seta amarela apontando para as configurações no jogo."
         )
         hook_inicio = f"Se você tem um PC fraco sem placa de vídeo e achava que não ia rodar {jogo_clean}, fica comigo até o final desse vídeo!"
-        
+
     elif categoria == "android":
         textos_thumb = [
             "TUDO DESBLOQUEADO!",
@@ -219,7 +322,7 @@ def bot_7_gerador_ctr_e_thumb(jogo_clean, categoria):
             "destacando as funções principais do mod."
         )
         hook_inicio = f"Fala pessoal! Saiu a nova versão atualizada de {jogo_clean} com tudo liberado e funcionando de primeira no Android."
-        
+
     else:  # PPSSPP
         textos_thumb = [
             "60 FPS FIXO! ⚡",
@@ -239,11 +342,19 @@ def bot_7_gerador_ctr_e_thumb(jogo_clean, categoria):
         "hook_inicio": hook_inicio
     }
 
+
 # ==============================================================================
 # PROCESSADOR GERAL & MOTOR DE MONTAGEM
 # ==============================================================================
 
-def extrair_titulos_reais_topo(jogo_clean, categoria):
+def extrair_titulos_reais_topo(jogo_clean, categoria, titulos_semana=None):
+    titulos = []
+    for t in (titulos_semana or []):
+        if t and len(t) > 8 and t not in titulos and pertence_ao_jogo_exato(t.lower(), jogo_clean):
+            titulos.append(t)
+        if len(titulos) >= 4:
+            return titulos
+
     if categoria == "pc":
         termo = f"{jogo_clean} pc fraco"
     elif categoria == "android":
@@ -252,14 +363,19 @@ def extrair_titulos_reais_topo(jogo_clean, categoria):
         termo = f"{jogo_clean} ppsspp iso"
 
     url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(termo)}"
-    titulos = []
     try:
         res = requests.get(url, headers=HEADERS_DESKTOP, cookies=COOKIES_YT, timeout=8)
         if res.status_code == 200:
             match = re.search(r'var ytInitialData\s*=\s*({.*?});</script>', res.text, re.DOTALL)
             if match:
                 data = json.loads(match.group(1))
-                contents = data.get('contents', {}).get('twoColumnSearchResultsRenderer', {}).get('primaryContents', {}).get('sectionListRenderer', {}).get('contents', [])
+                contents = (
+                    data.get('contents', {})
+                    .get('twoColumnSearchResultsRenderer', {})
+                    .get('primaryContents', {})
+                    .get('sectionListRenderer', {})
+                    .get('contents', [])
+                )
                 for section in contents:
                     item_list = section.get('itemSectionRenderer', {}).get('contents', [])
                     for item in item_list:
@@ -273,6 +389,7 @@ def extrair_titulos_reais_topo(jogo_clean, categoria):
         pass
 
     return titulos
+
 
 def montar_caixa_tags_500(termo_map, frequencia):
     termos_ordenados = sorted(frequencia.keys(), key=lambda x: frequencia[x], reverse=True)
@@ -289,6 +406,7 @@ def montar_caixa_tags_500(termo_map, frequencia):
             break
 
     return ", ".join(tags_finais)
+
 
 def gerar_descricao_seo(jogo_clean, versao, categoria, tags_caixa):
     ver_str = f" {versao}" if versao else ""
@@ -322,7 +440,7 @@ def gerar_descricao_seo(jogo_clean, versao, categoria, tags_caixa):
     desc.append(f"{tags_caixa}")
 
     clean_hash = re.sub(r'[^a-zA-Z0-9]', '', jogo_clean)
-    
+
     if categoria == "pc":
         desc.append(f"\n📌 HASHTAGS:\n#{clean_hash} #{clean_hash}PC #{clean_hash}PCFraco #PCFraco #{ANO_ATUAL}")
     elif categoria == "android":
@@ -331,6 +449,7 @@ def gerar_descricao_seo(jogo_clean, versao, categoria, tags_caixa):
         desc.append(f"\n📌 HASHTAGS:\n#{clean_hash} #{clean_hash}PPSSPP #PPSSPP #PSP #AndroidGames #{ANO_ATUAL}")
 
     return "\n".join(desc)
+
 
 def executar_gerador():
     jogo_raw = os.getenv("GAME_NAME", "GTA 5 Lite").strip()
@@ -341,25 +460,28 @@ def executar_gerador():
     jogo_clean = re.sub(r'[\(\)]', '', jogo_raw).strip()
 
     print("=" * 80)
-    print(f"🤖 ROBÔ SEO YOUTUBE TURBO 7.0 (SISTEMA COM 7 BOTS + CTR): {jogo_clean.upper()} {versao}")
+    print(f"🤖 ROBÔ SEO YOUTUBE TURBO 7.1 (FOCO SEMANAL + JOGO EXATO): {jogo_clean.upper()} {versao}")
     print(f"📂 Categoria: {categoria.upper()} | Público Idioma: {idioma_modo.upper()}")
     print("=" * 80)
+
+    print("[+] Buscando movimentação recente da semana no YouTube...")
+    termos_semana, titulos_semana = minerar_tendencias_da_semana_yt(jogo_clean, categoria, idioma_modo)
 
     if categoria == "android":
         print("[+] Ativando BOTS 1 & 2 (Especialistas em Android APK)...")
         buscas = bot_1_minerador_android(jogo_clean, idioma_modo)
-        termo_map, freq = bot_2_filtro_android(buscas, jogo_clean)
+        termo_map, freq = bot_2_filtro_android(buscas, jogo_clean, termos_semana)
     elif categoria == "ppsspp":
         print("[+] Ativando BOTS 3 & 4 (Especialistas em PPSSPP / PSP)...")
         buscas = bot_3_minerador_ppsspp(jogo_clean, idioma_modo)
-        termo_map, freq = bot_4_filtro_ppsspp(buscas, jogo_clean)
+        termo_map, freq = bot_4_filtro_ppsspp(buscas, jogo_clean, termos_semana)
     else:  # PC
         print("[+] Ativando BOTS 5 & 6 (Especialistas em Jogos para PC)...")
         buscas = bot_5_minerador_pc(jogo_clean, idioma_modo)
-        termo_map, freq = bot_6_filtro_pc(buscas, jogo_clean)
+        termo_map, freq = bot_6_filtro_pc(buscas, jogo_clean, termos_semana)
 
     # 1. Títulos do topo em tempo real
-    titulos = extrair_titulos_reais_topo(jogo_clean, categoria)
+    titulos = extrair_titulos_reais_topo(jogo_clean, categoria, titulos_semana)
     print("\n🔥 TOP TÍTULOS DE ALTA PERFORMANCE (ANTI-STRIKE & SEO REAL):")
     print("-" * 80)
     if titulos:
@@ -398,6 +520,7 @@ def executar_gerador():
     print("-" * 80)
     print(descricao)
     print("=" * 80)
+
 
 if __name__ == "__main__":
     executar_gerador()
