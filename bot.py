@@ -79,8 +79,7 @@ def extrair_numero_inteligente(texto, href=""):
 
 def analisar_recencia_estrita(texto):
     """
-    Exige comprovação explícita no HTML de que o número foi postado recentemente (< 2h)
-    e extrai o carimbo de tempo/hora quando disponível.
+    Exige comprovação explícita de recência (< 2h) e rejeita marcas antigas ou textos de menu.
     """
     texto_limpo = re.sub(r"\s+", " ", texto or "").strip()
     texto_lc = texto_limpo.lower()
@@ -97,6 +96,7 @@ def analisar_recencia_estrita(texto):
             "day ago",
             "days ago",
             "dias atrás",
+            "semanas atrás",
             "meses atrás",
             "anos atrás",
         ]
@@ -106,36 +106,63 @@ def analisar_recencia_estrita(texto):
     m_hora_exata = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", texto_lc)
     hora_str = m_hora_exata.group(0) if m_hora_exata else ""
 
-    if any(term in texto_lc for term in ["just now", "agora mesmo", "agora", "added now", "new number"]):
-        detalhe = f" ({hora_str})" if hora_str else ""
-        return True, f"🔥 ULTRA FRESH (Adicionado agora{detalhe})", 100, hora_str
-
     match_min = re.search(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes|minutos|m)\s*(?:ago|atrás)\b", texto_lc)
     if match_min:
         mins = int(match_min.group(1))
         if mins <= 120:
             detalhe = f" | Hora ref: {hora_str}" if hora_str else ""
-            return True, f"🟢 FRESH (Adicionado há {mins} min{detalhe})", 90 - mins, hora_str
-        return False, f"🔴 ANTIGO (Adicionado há {mins} min)", 0, hora_str
+            return True, f"🟢 FRESH (Há {mins} min{detalhe})", 90 - mins, hora_str
+        return False, f"🔴 ANTIGO (Há {mins} min)", 0, hora_str
 
     match_hour = re.search(r"\b(\d{1,2})\s*(?:hour|hours|hora|horas|h)\s*(?:ago|atrás)\b", texto_lc)
     if match_hour:
         horas = int(match_hour.group(1))
         if horas <= 2:
             detalhe = f" | Hora ref: {hora_str}" if hora_str else ""
-            return True, f"🟡 RECENTE (Adicionado há {horas}h{detalhe})", 60 - (horas * 10), hora_str
-        return False, f"🔴 DESPOSICIONADO (Adicionado há {horas}h)", 0, hora_str
+            return True, f"🟡 RECENTE (Há {horas}h{detalhe})", 60 - (horas * 10), hora_str
+        return False, f"🔴 DESPOSICIONADO (Há {horas}h)", 0, hora_str
+
+    if any(term in texto_lc for term in ["just now", "agora mesmo", "added now", "new number"]):
+        detalhe = f" ({hora_str})" if hora_str else ""
+        return True, f"🔥 ULTRA FRESH (Agora{detalhe})", 100, hora_str
 
     if hora_str and any(k in texto_lc for k in ["today", "hoje", "added", "online", "active"]):
-        return True, f"🟡 RECENTE (Horário registrado: {hora_str})", 55, hora_str
+        return True, f"🟡 RECENTE (Horário: {hora_str})", 55, hora_str
 
     return False, "❌ DESCARTE: Sem indicador exato de tempo recente", 0, hora_str
 
 
+def tem_mensagem_antiga_na_caixa(texto_lc):
+    """
+    Verifica se dentro da caixa de SMS existem mensagens de horas (> 2h), dias, semanas, meses ou anos.
+    """
+    if any(
+        t in texto_lc
+        for t in [
+            "year ago",
+            "years ago",
+            "month ago",
+            "months ago",
+            "week ago",
+            "weeks ago",
+            "day ago",
+            "days ago",
+            "dias atrás",
+            "semanas atrás",
+            "meses atrás",
+            "anos atrás",
+        ]
+    ):
+        return True, "Mensagens de dias/semanas/meses na caixa"
+
+    for m in re.finditer(r"\b(\d{1,3})\s*(?:hour|hours|hora|horas|h)\s*(?:ago|atrás)\b", texto_lc):
+        if int(m.group(1)) > 2:
+            return True, f"Mensagem de {m.group(1)}h atrás na caixa"
+
+    return False, ""
+
+
 async def aguardar_desafio_cloudflare(page, max_espera_seg=12):
-    """
-    Aguarda brevemente caso a página exiba tela de verificação/Cloudflare.
-    """
     for _ in range(max_espera_seg):
         try:
             titulo = (await page.title() or "").lower()
@@ -312,6 +339,7 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
                     "view a short ad",
                     "take action to continue accessing",
                     "unlock messages",
+                    "code after a short form",
                 ]
             )
 
@@ -334,19 +362,8 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
             item["usos_youtube"] = sum(len(re.findall(p, conteudo_lc, re.IGNORECASE)) for p in padroes_yt)
             item["usos_google"] = sum(len(re.findall(p, conteudo_lc, re.IGNORECASE)) for p in padroes_google)
 
-            termos_antigos = [
-                "year ago",
-                "years ago",
-                "month ago",
-                "months ago",
-                "week ago",
-                "weeks ago",
-                "dias atrás",
-                "days ago",
-                "semanas atrás",
-                "meses atrás",
-            ]
-            item["fossil"] = any(termo in conteudo_lc for termo in termos_antigos)
+            msg_antiga, motivo_antigo = tem_mensagem_antiga_na_caixa(conteudo_lc)
+            item["fossil"] = msg_antiga
 
             sinais_reuso = [
                 "already used",
@@ -356,17 +373,20 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
                 "invalid phone number",
                 "já foi usado",
                 "limite atingido",
+                "security code",
+                "verification",
             ]
             codigos_otp_encontrados = len(re.findall(r"\b(?:g-\d{5,6}|\d{4,8})\b", conteudo_lc))
 
             if bloqueio_conteudo:
                 item["ja_usado_suspeito"] = True
-                item["motivo_descarte"] = "Caixa bloqueada por anúncio/paywall"
-            elif any(s in conteudo_lc for s in sinais_reuso) or resultado.get("linhasSms", 0) >= 20 or codigos_otp_encontrados >= 6:
+                item["motivo_descarte"] = "Caixa bloqueada por anúncio/formulário"
+            elif msg_antiga:
                 item["ja_usado_suspeito"] = True
-                item["motivo_descarte"] = "Histórico intenso / possível reuso"
-            elif item["fossil"]:
-                item["motivo_descarte"] = "Mensagens antigas na caixa"
+                item["motivo_descarte"] = motivo_antigo
+            elif any(s in conteudo_lc for s in sinais_reuso) or resultado.get("linhasSms", 0) >= 8 or codigos_otp_encontrados >= 4:
+                item["ja_usado_suspeito"] = True
+                item["motivo_descarte"] = "Histórico de mensagens/códigos na caixa"
 
         except Exception:
             item["usos_youtube"] = 999
@@ -439,11 +459,11 @@ def exibir_relatorio(analisados, total_coletados):
     print("\n📊 Estatísticas da Varredura:")
     print(f"   • Candidatos extraídos: {total_coletados}")
     print(f"   • Descartados por bloqueio/histórico/reuso: {descartados_reuso}")
-    print(f"   • Validados (< 2h e sem histórico pesado): {len(validos)}")
+    print(f"   • Validados (< 2h e sem histórico): {len(validos)}")
 
 
 async def main():
-    print("\n⚡ [BOT SMS VERIFICATION v22 - ANTI-PAYWALL + STRICT REUSE ENGINE] Iniciando...")
+    print("\n⚡ [BOT SMS VERIFICATION v23 - INBOX AGE + ANTI-REUSE GUARD] Iniciando...")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
