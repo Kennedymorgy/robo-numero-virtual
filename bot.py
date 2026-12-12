@@ -41,15 +41,6 @@ FONTES_SMS = [
     {"nome": "7SIM", "url": "https://7sim.net/", "tipo": "padrao"},
 ]
 
-STEALTH_INIT_SCRIPT = """
-() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    window.chrome = window.chrome || { runtime: {} };
-    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en', 'pt-BR'] });
-    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-}
-"""
-
 
 def extrair_numero_inteligente(texto, href=""):
     """
@@ -94,7 +85,22 @@ def analisar_recencia_estrita(texto):
     texto_limpo = re.sub(r"\s+", " ", texto or "").strip()
     texto_lc = texto_limpo.lower()
 
-    if any(t in texto_lc for t in ["year ago", "years ago", "month ago", "months ago", "week ago", "weeks ago", "day ago", "days ago", "dias atrás", "meses atrás", "anos atrás"]):
+    if any(
+        t in texto_lc
+        for t in [
+            "year ago",
+            "years ago",
+            "month ago",
+            "months ago",
+            "week ago",
+            "weeks ago",
+            "day ago",
+            "days ago",
+            "dias atrás",
+            "meses atrás",
+            "anos atrás",
+        ]
+    ):
         return False, "❌ DESCARTE: Carimbo antigo detectado", 0, ""
 
     m_hora_exata = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", texto_lc)
@@ -133,7 +139,12 @@ async def aguardar_desafio_cloudflare(page, max_espera_seg=12):
     for _ in range(max_espera_seg):
         try:
             titulo = (await page.title() or "").lower()
-            corpo = (await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 1200).toLowerCase() : ''") or "")
+            corpo = (
+                await page.evaluate(
+                    "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 1200).toLowerCase() : ''"
+                )
+                or ""
+            )
             bloqueio = any(
                 marcador in titulo or marcador in corpo
                 for marcador in [
@@ -167,14 +178,14 @@ async def configurar_contexto_anti_cloudflare(browser):
             "DNT": "1",
         },
     )
-    await context.add_init_script(STEALTH_INIT_SCRIPT)
 
     async def _filtrar_rotas(route):
         req = route.request
         url_lc = req.url.lower()
         tipo_rec = req.resource_type
         if tipo_rec in ("image", "media", "font") or any(
-            ext in url_lc for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".mp3", ".woff", ".woff2", ".ttf", ".otf"]
+            ext in url_lc
+            for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".mp3", ".woff", ".woff2", ".ttf", ".otf"]
         ):
             await route.abort()
             return
@@ -207,7 +218,7 @@ async def processar_fonte(fonte, browser, semaphore):
 
             elementos_dom = await page.evaluate(
                 """() => {
-                    const seletores = 'a, .number-card, .card, tr, .col-md-4, .col-sm-6, .col-12, .free-number-card, [class*="number"], li';
+                    const seletores = 'a, .number-card, .card, tr, .col-md-4, .col-sm-6, .col-12, .free-number-card, [class*="number"], li, div';
                     const itens = [];
                     const vistos = new Set();
                     document.querySelectorAll(seletores).forEach(el => {
@@ -294,6 +305,16 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
             conteudo_lc = (resultado["texto"] or "").lower()
             item["leitura_ok"] = resultado["tamanho"] > 50
 
+            bloqueio_conteudo = any(
+                b in conteudo_lc
+                for b in [
+                    "unlock received sms content",
+                    "view a short ad",
+                    "take action to continue accessing",
+                    "unlock messages",
+                ]
+            )
+
             padroes_yt = [
                 r"\bg-\d{5,6}\b",
                 r"\byoutube\b",
@@ -327,7 +348,6 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
             ]
             item["fossil"] = any(termo in conteudo_lc for termo in termos_antigos)
 
-            # Sinais de número já queimado/reutilizado com frequência ou limite atingido
             sinais_reuso = [
                 "already used",
                 "too many requests",
@@ -338,7 +358,11 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
                 "limite atingido",
             ]
             codigos_otp_encontrados = len(re.findall(r"\b(?:g-\d{5,6}|\d{4,8})\b", conteudo_lc))
-            if any(s in conteudo_lc for s in sinais_reuso) or resultado.get("linhasSms", 0) >= 25 or codigos_otp_encontrados >= 8:
+
+            if bloqueio_conteudo:
+                item["ja_usado_suspeito"] = True
+                item["motivo_descarte"] = "Caixa bloqueada por anúncio/paywall"
+            elif any(s in conteudo_lc for s in sinais_reuso) or resultado.get("linhasSms", 0) >= 20 or codigos_otp_encontrados >= 6:
                 item["ja_usado_suspeito"] = True
                 item["motivo_descarte"] = "Histórico intenso / possível reuso"
             elif item["fossil"]:
@@ -414,18 +438,17 @@ def exibir_relatorio(analisados, total_coletados):
     descartados_reuso = sum(1 for i in analisados if i.get("ja_usado_suspeito") or i.get("fossil"))
     print("\n📊 Estatísticas da Varredura:")
     print(f"   • Candidatos extraídos: {total_coletados}")
-    print(f"   • Descartados por histórico/reuso: {descartados_reuso}")
+    print(f"   • Descartados por bloqueio/histórico/reuso: {descartados_reuso}")
     print(f"   • Validados (< 2h e sem histórico pesado): {len(validos)}")
 
 
 async def main():
-    print("\n⚡ [BOT SMS VERIFICATION v21 - CLOUDFLARE + ANTI-REUSE ENGINE] Iniciando...")
+    print("\n⚡ [BOT SMS VERIFICATION v22 - ANTI-PAYWALL + STRICT REUSE ENGINE] Iniciando...")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
             args=[
-                "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
             ],
