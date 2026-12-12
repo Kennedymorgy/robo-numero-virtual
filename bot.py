@@ -103,6 +103,10 @@ def analisar_recencia_estrita(texto):
     ):
         return False, "❌ DESCARTE: Carimbo antigo detectado", 0, ""
 
+    for m in re.finditer(r"\b(\d{1,3})\s*(?:hour|hours|hora|horas|h)\s*(?:ago|atrás)\b", texto_lc):
+        if int(m.group(1)) > 2:
+            return False, f"🔴 ANTIGO (Há {m.group(1)}h)", 0, ""
+
     m_hora_exata = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", texto_lc)
     hora_str = m_hora_exata.group(0) if m_hora_exata else ""
 
@@ -241,7 +245,7 @@ async def processar_fonte(fonte, browser, semaphore):
         try:
             await page.goto(fonte["url"], timeout=35000, wait_until="domcontentloaded")
             await aguardar_desafio_cloudflare(page, max_espera_seg=10)
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(1800)
 
             elementos_dom = await page.evaluate(
                 """() => {
@@ -298,6 +302,101 @@ async def processar_fonte(fonte, browser, semaphore):
         return numeros_encontrados
 
 
+async def _coletar_conteudo_com_paginacao(page, max_paginas=4):
+    """
+    Lê a página atual da caixa de SMS e avança por links/botões de paginação
+    para inspecionar mensagens mais antigas também.
+    """
+    textos_acumulados = []
+    urls_visitadas = set()
+    total_tamanho = 0
+    total_linhas = 0
+
+    for _ in range(max_paginas):
+        url_atual = page.url or ""
+        if url_atual and url_atual in urls_visitadas:
+            break
+        if url_atual:
+            urls_visitadas.add(url_atual)
+
+        resultado = await page.evaluate(
+            """() => {
+                const elems = document.querySelectorAll('table, .messages, .sms-list, .messages-list, .chat-box, main, body');
+                let texto = '';
+                let linhasSms = 0;
+                elems.forEach(el => { texto += ' ' + (el.innerText || ''); });
+                document.querySelectorAll('tr, .message, .sms-item, .msg').forEach(row => {
+                    const t = (row.innerText || '').trim();
+                    if (t.length > 8) linhasSms += 1;
+                });
+                return { texto: texto, tamanho: texto.length, linhasSms: linhasSms };
+            }"""
+        )
+
+        texto_pag = resultado.get("texto") or ""
+        if texto_pag:
+            textos_acumulados.append(texto_pag)
+        total_tamanho += resultado.get("tamanho") or 0
+        total_linhas += resultado.get("linhasSms") or 0
+
+        # Se já encontrou mensagem antiga, não precisa avançar mais páginas
+        if tem_mensagem_antiga_na_caixa(texto_pag.lower())[0]:
+            break
+
+        # Procura próximo link ou botão de paginação
+        prox_info = await page.evaluate(
+            """() => {
+                const candidatos = Array.from(document.querySelectorAll('.pagination a, .pagination button, nav a, a, button'));
+                for (const el of candidatos) {
+                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                    const href = (el.getAttribute('href') || '').trim();
+                    if (
+                        txt === '»' || txt === 'next' || txt === 'próximo' || txt === '>' ||
+                        aria.includes('next') || /^(2|3|4)$/.test(txt)
+                    ) {
+                        const cls = (el.className || '').toLowerCase();
+                        const ativo = cls.includes('active') || cls.includes('current') || el.getAttribute('aria-current') === 'page';
+                        if (!ativo) {
+                            return { href, txt };
+                        }
+                    }
+                }
+                return null;
+            }"""
+        )
+
+        if not prox_info:
+            break
+
+        href_prox = prox_info.get("href") or ""
+        try:
+            if href_prox and not href_prox.startswith("#") and not href_prox.lower().startswith("javascript:"):
+                alvo_url = urljoin(page.url, href_prox)
+                if alvo_url in urls_visitadas:
+                    break
+                await page.goto(alvo_url, timeout=20000, wait_until="domcontentloaded")
+                await aguardar_desafio_cloudflare(page, max_espera_seg=6)
+                await page.wait_for_timeout(1200)
+            else:
+                btn = page.locator(".pagination a, .pagination button, nav a, a, button").filter(
+                    has_text=re.compile(r"^(»|next|próximo|>|2|3|4)$", re.I)
+                ).first
+                if await btn.count() > 0:
+                    await btn.click(timeout=5000)
+                    await page.wait_for_timeout(1200)
+                else:
+                    break
+        except Exception:
+            break
+
+    return {
+        "texto": "\n".join(textos_acumulados),
+        "tamanho": total_tamanho,
+        "linhasSms": total_linhas,
+    }
+
+
 async def analisar_caixa_sms_completa(item, browser, semaphore):
     async with semaphore:
         context = await configurar_contexto_anti_cloudflare(browser)
@@ -315,19 +414,7 @@ async def analisar_caixa_sms_completa(item, browser, semaphore):
             await aguardar_desafio_cloudflare(page, max_espera_seg=8)
             await page.wait_for_timeout(1500)
 
-            resultado = await page.evaluate(
-                """() => {
-                    const elems = document.querySelectorAll('table, .messages, .sms-list, .messages-list, .chat-box, main, body');
-                    let texto = '';
-                    let linhasSms = 0;
-                    elems.forEach(el => { texto += ' ' + (el.innerText || ''); });
-                    document.querySelectorAll('tr, .message, .sms-item, .msg').forEach(row => {
-                        const t = (row.innerText || '').trim();
-                        if (t.length > 8) linhasSms += 1;
-                    });
-                    return { texto: texto, tamanho: texto.length, linhasSms: linhasSms };
-                }"""
-            )
+            resultado = await _coletar_conteudo_com_paginacao(page, max_paginas=4)
 
             conteudo_lc = (resultado["texto"] or "").lower()
             item["leitura_ok"] = resultado["tamanho"] > 50
@@ -463,7 +550,7 @@ def exibir_relatorio(analisados, total_coletados):
 
 
 async def main():
-    print("\n⚡ [BOT SMS VERIFICATION v23 - INBOX AGE + ANTI-REUSE GUARD] Iniciando...")
+    print("\n⚡ [BOT SMS VERIFICATION v24 - PAGINATION SCAN + ANTI-REUSE GUARD] Iniciando...")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
